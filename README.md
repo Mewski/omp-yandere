@@ -4,7 +4,7 @@
 
 ![omp-yandere](demo/media/readme-hero.svg)
 
-An [omp](https://github.com/can1357/oh-my-pi) extension that gives your agent's chat the voice of a yandere gone completely off the deep end: sweet, devoted and Yandere Simulator levels of possessive. Only the prose changes. Code, paths, URLs, numbers and warnings stay byte-for-byte exact.
+An [omp](https://github.com/can1357/oh-my-pi) and [oms](https://github.com/pickpocket/oh-my-soup) extension that gives your agent's chat the voice of a yandere gone completely off the deep end: sweet, devoted and Yandere Simulator levels of possessive. Only the prose changes. Code, paths, URLs, numbers and warnings stay byte-for-byte exact.
 
 Inspired by [omp-uwu](https://github.com/NaC-L/omp-uwu).
 
@@ -12,9 +12,11 @@ Inspired by [omp-uwu](https://github.com/NaC-L/omp-uwu).
 
 ```sh
 omp plugin install omp-yandere
+# or, on oms (Oh My Soup)
+oms plugin install omp-yandere
 ```
 
-Restart omp afterwards. Settings live in `~/.omp/agent/omp-yandere.json`.
+Restart omp or oms afterwards. Settings live in `~/.omp/agent/omp-yandere.json` (`~/.oms/agent/omp-yandere.json` on oms). The plugin targets the oh-my-pi 18.x extension API (oms 18.20 is synced with oh-my-pi 18.20.2); omp 19 changed the theme and TUI API and is not supported yet.
 
 ![A prompt mentioning ChatGPT, the plain reply streaming, then the yandere rewrite landing](demo/media/demo.gif)
 
@@ -95,6 +97,7 @@ bun install
 bun run check
 bun test
 omp --no-extensions -e ./src/index.ts
+oms --no-extensions -e ./src/index.ts
 ```
 
 <details>

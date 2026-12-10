@@ -1,6 +1,8 @@
 import type { ExtensionUiComponent, Theme } from "@oh-my-pi/pi-coding-agent";
-import { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@oh-my-pi/pi-tui";
+import { hostTui } from "./host-tui.ts";
 import { atLeast, DERE_LEVELS, type DereLevel, levelRank, type YandereLocale, yanderify, yanderifyProse } from "./yandere.ts";
+
+const { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } = hostTui;
 
 const TITLE_FACES: Record<DereLevel, string> = { dere: "♡", clingy: "♡", obsessed: "(◉‿◉)🔪", yanderu: "(◉ˍ◉)🔪" };
 

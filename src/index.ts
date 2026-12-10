@@ -1,7 +1,7 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import * as PiTui from "@oh-my-pi/pi-tui";
 import { blush, blushMarks, type ContainerClass, installBlush, themePaint } from "./blush.ts";
+import { hostTui } from "./host-tui.ts";
 import { installNativeStalker } from "./native-stalker.ts";
 import { createStatusCard, DEFAULT_SETTINGS, type YandereSettings, type YandereStatus } from "./status.ts";
 import { stalkerPoseAt, stalkerPoseMs, YamiKawaiiTheme } from "./theme.ts";
@@ -536,7 +536,7 @@ export default function yandereExtension(pi: ExtensionAPI) {
     loadPlain(ctx);
     syncColors(ctx);
     renderAllowed = ctx.mode === "tui";
-    nativeStalker ??= installNativeStalker(PiTui, {
+    nativeStalker ??= installNativeStalker(hostTui, {
       get periodMs() { return stalkerPoseMs(level); },
       pose: (now) => renderAllowed && enabled && colorsEnabled ? stalkerPoseAt(pi.pi.theme, now) : undefined,
     });
