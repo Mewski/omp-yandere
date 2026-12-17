@@ -1,10 +1,9 @@
-import { getThemeByName, setThemeInstance, Theme } from "@oh-my-pi/pi-coding-agent";
-import { Container } from "@oh-my-pi/pi-tui";
-import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import { UserMessageComponent } from "@oh-my-pi/pi-tui/chat/user-message";
-import { renderSegment } from "@oh-my-pi/pi-tui/status-line";
-import type { SegmentContext } from "@oh-my-pi/pi-tui/status-line";
-import { blush, blushMarks, installBlush, themePaint } from "../src/blush.ts";
+import { type ExtensionTheme, getThemeByName } from "@oh-my-pi/pi-coding-agent";
+import { renderMarkdown } from "@oh-my-pi/pi-tui/text/markdown/index";
+import { padTo, wrap } from "@oh-my-pi/pi-tui/text/width";
+import { setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { bold, createTheme, inverse, strikethrough, underline } from "@oh-my-pi/pi-tui/theme/theme";
+import { blushMarkdown, themePaint } from "../src/blush.ts";
 import { createStatusCard, type YandereStatus } from "../src/status.ts";
 import { tintTheme } from "../src/theme.ts";
 
@@ -16,45 +15,49 @@ const THEME = "dark-sunset";
 
 const theme = await getThemeByName(THEME);
 if (!theme) throw new Error(`omp theme ${THEME} not found`);
-if (theme.getColorMode() !== "truecolor") throw new Error("run with COLORTERM=truecolor so colors match the theme exactly");
-tintTheme(Theme, theme);
-setThemeInstance(theme);
-const rendering = installBlush(Container, {
-  isActive: () => true,
-  transform: (text) => blush(text, themePaint(() => theme)),
-  native: (text) => ({ text, marks: blushMarks(text) }),
-});
+if (theme.depth !== "truecolor") throw new Error("run with COLORTERM=truecolor so colors match the theme exactly");
+const tinted = tintTheme(createTheme, theme);
+setCurrentTheme(tinted);
 
 const CHAT_WIDTH = 76;
 const [prompt, plain, rewrite] = await Promise.all(["prompt.txt", "plain.txt", "rewrite.txt"].map(async (name) =>
   (await Bun.file(`${transcripts}/${name}`).text()).replace(/\r\n/g, "\n").trim()));
-const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
-const message = (text: string) => ({
-  role: "assistant", content: [{ type: "text", text }], api: "demo", provider: "demo", model: "demo",
-  usage, stopReason: "stop", timestamp: 0,
-}) as never;
+/** The user's prompt as omp draws it: a `userMessageBg` bubble, one cell of padding on every side. */
+const bubble = (text: string): string[] =>
+  ["", ...wrap(text, CHAT_WIDTH - 2).map((row) => ` ${tinted.fg("userMessageText", row)}`), ""]
+    .map((row) => tinted.bg("userMessageBg", padTo(row, CHAT_WIDTH)));
+const paint = themePaint(() => tinted);
+const reply = (text: string) => renderMarkdown(blushMarkdown(text, paint), CHAT_WIDTH, { theme: tinted });
 const chat: Frame[] = [{ ms: 600, lines: [] }];
-for (let n = 8; n < prompt.length; n += 8) chat.push({ ms: 30, lines: new UserMessageComponent(prompt.slice(0, n)).render(CHAT_WIDTH) });
-const sent = new UserMessageComponent(prompt).render(CHAT_WIDTH);
+for (let n = 8; n < prompt.length; n += 8) chat.push({ ms: 30, lines: bubble(prompt.slice(0, n)) });
+const sent = bubble(prompt);
 chat.push({ ms: 900, lines: sent });
-const component = new AssistantMessageComponent();
-for (let n = 6; n < plain.length + 6; n += 6) {
-  component.updateContent(message(plain.slice(0, n)));
-  chat.push({ ms: 40, lines: [...sent, "", ...component.render(CHAT_WIDTH)] });
-}
+for (let n = 6; n < plain.length + 6; n += 6) chat.push({ ms: 40, lines: [...sent, "", ...reply(plain.slice(0, n))] });
 chat.at(-1)!.ms = 1400;
-component.updateContent(message(rewrite));
-chat.push({ ms: 6000, lines: [...sent, "", ...component.render(CHAT_WIDTH)] });
+chat.push({ ms: 6000, lines: [...sent, "", ...reply(rewrite)] });
 await Bun.write(`${captures}/chat.json`, `${JSON.stringify({ theme: THEME, width: CHAT_WIDTH, frames: chat }, null, 1)}\n`);
+
+/** The theme as omp hands it to extension UI: methods bound to the theme, plus the attribute helpers. */
+const HELPERS = new Map<PropertyKey, (text: string) => string>([
+  ["bold", bold], ["underline", underline], ["strikethrough", strikethrough], ["inverse", inverse],
+  ["italic", (text) => tinted.style("em", text)],
+]);
+const extensionTheme = new Proxy(tinted, {
+  get(target, prop) {
+    const helper = HELPERS.get(prop);
+    if (helper) return helper;
+    const value = Reflect.get(target, prop, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  },
+}) as unknown as ExtensionTheme;
 
 const DASH_WIDTH = 68;
 const KEYS = { down: "\x1b[B", right: "\x1b[C", left: "\x1b[D", tab: "\t" } as const;
 const status: YandereStatus = {
   enabled: true, style: "rewrite", level: "obsessed", locale: "auto", colorsEnabled: true,
-  rewrite: "available", display: "available",
-  nativeDisplay: rendering.isNativeSupported() ? "available" : "unavailable", promptFallback: false,
+  rewrite: "available", display: "available", promptFallback: false,
 };
-const card = createStatusCard(status, theme, () => {}, () => {});
+const card = createStatusCard(status, extensionTheme, () => {}, () => {});
 const script: [keyof typeof KEYS | null, number][] = [
   [null, 1600],
   ["down", 500], ["right", 1100], ["right", 1100], ["left", 700], ["left", 900],
@@ -69,16 +72,13 @@ const dashboard: Frame[] = script.map(([key, ms]) => {
 });
 await Bun.write(`${captures}/dashboard.json`, `${JSON.stringify({ theme: THEME, width: DASH_WIDTH, frames: dashboard }, null, 1)}\n`);
 
+/** omp's status-line brand while a turn runs: the activity frame (80 ms each) and the elapsed seconds, in `accent`. */
+const FRAME_MS = 80;
+const frames = tinted.symbols.activityFrames;
 const stalker: Frame[] = [];
-const cycleTicks = theme.getSpinnerFrames("activity").length;
-for (let tick = 0; tick < cycleTicks * 2; tick += 3) {
-  const context = {
-    now: new Date(tick * 80),
-    turnElapsedMs: tick * 80,
-    brandFgAnsi: theme.getFgAnsi("accent"),
-    options: {},
-  } as SegmentContext;
-  stalker.push({ ms: 240, lines: [renderSegment("pi", context).content] });
+for (let tick = 0; tick < frames.length * 2; tick += 3) {
+  const elapsed = tick * FRAME_MS;
+  stalker.push({ ms: 3 * FRAME_MS, lines: [tinted.fg("accent", `${frames[tick % frames.length]} ${Math.floor(elapsed / 1000)}s`)] });
 }
 await Bun.write(`${captures}/stalker.json`, `${JSON.stringify({ theme: THEME, kind: "stalker", width: 40, frames: stalker }, null, 1)}\n`);
 console.log(`captured ${chat.length} chat frames, ${dashboard.length} dashboard frames and ${stalker.length} stalker frames`);

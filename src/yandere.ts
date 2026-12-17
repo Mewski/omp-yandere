@@ -379,7 +379,7 @@ export function yanderifyProse(text: string, options: YandereOptions = {}): stri
 }
 
 type MarkdownContainer = { kind: "quote" } | { kind: "list"; indent: number };
-type SourceRange = { start: number; end: number };
+export type SourceRange = { start: number; end: number };
 
 function consumeMarkdownContainers(line: string, containers: readonly MarkdownContainer[]): { offset: number; count: number; column: number } {
   let offset = 0;
@@ -410,6 +410,18 @@ function consumeMarkdownContainers(line: string, containers: readonly MarkdownCo
 }
 
 export function yanderifyMarkdownProse(text: string, options: YandereOptions = {}): string {
+  return rewriteText(text, options, options.level === "dere", markdownCodeRanges(text));
+}
+
+/** Sorted source ranges of `text` drawn literally: Markdown code, link destinations, HTML tags and bare URLs. */
+export function markdownLiteralRanges(text: string): SourceRange[] {
+  const ranges = [...markdownCodeRanges(text)];
+  for (const match of text.matchAll(MARKDOWN_OPAQUE_INLINE)) ranges.push({ start: match.index, end: match.index + match[0].length });
+  return ranges.sort((a, b) => a.start - b.start);
+}
+
+/** Sorted source ranges of `text`'s Markdown code: fenced, indented and math blocks, and inline code spans. */
+function markdownCodeRanges(text: string): readonly SourceRange[] {
   const ranges: SourceRange[] = [];
   let containers: MarkdownContainer[] = [];
   let fence: { char: string; length: number; containers: MarkdownContainer[] } | undefined;
@@ -517,7 +529,7 @@ export function yanderifyMarkdownProse(text: string, options: YandereOptions = {
     gapStart = blocks[index]?.end ?? text.length;
   }
   ranges.sort((a, b) => a.start - b.start);
-  return rewriteText(text, options, options.level === "dere", ranges);
+  return ranges;
 }
 
 function rewriteText(text: string, options: YandereOptions, decorate: boolean, protectedRanges?: readonly SourceRange[]): string {

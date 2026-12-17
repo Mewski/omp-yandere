@@ -16,7 +16,7 @@ omp plugin install omp-yandere
 oms plugin install omp-yandere
 ```
 
-Restart omp or oms afterwards. Settings live in `~/.omp/agent/omp-yandere.json` (`~/.oms/agent/omp-yandere.json` on oms). The plugin targets the oh-my-pi 18.x extension API (oms 18.20 is synced with oh-my-pi 18.20.2); omp 19 changed the theme and TUI API and is not supported yet.
+Restart omp or oms afterwards. Settings live in `~/.omp/agent/omp-yandere.json` (`~/.oms/agent/omp-yandere.json` on oms). The plugin targets the omp 19 extension API (tested with omp 19.7.1). omp 18 and oms releases synced with oh-my-pi 18.x need `omp-yandere@0.3.4`.
 
 ![A prompt mentioning ChatGPT, the plain reply streaming, then the yandere rewrite landing](demo/media/demo.gif)
 
@@ -64,9 +64,9 @@ The rewrite is deterministic and idempotent. Negations, warnings and Turkish cri
 
 | Style | How |
 |---|---|
-| `rewrite` | Default. Restyles each finished reply. The styled text is what you see, copy and save, but the model always gets its own plain replies back, so the persona never seeps into its context or thinking. On omp older than 18.4.4, which lacks the rewrite hook, the first turn uses the prompt instead |
+| `rewrite` | Default. Restyles each finished reply. The styled text is what you see, copy and save, but the model always gets its own plain replies back, so the persona never seeps into its context or thinking |
 | `prompt` | The model plays the persona itself |
-| `display` | Experimental. Restyles only what the TUI draws; history and model context keep the plain reply |
+| `display` | Experimental. Restyles only what the TUI draws; history and model context keep the plain reply. Needs omp's **Extension Reply Renderers** setting (`extensionRenderers.assistantText`) |
 
 ![Where each style applies](demo/media/style-map.svg)
 
@@ -86,7 +86,9 @@ The rewrite is deterministic and idempotent. Negations, warnings and Turkish cri
 
 ## Colors
 
-`/yandere colors on` tints whatever omp theme you use: accents, borders, Markdown and your message bubble turn pink, plum and crimson, and faces, hearts and `＊roleplay actions＊` are colored at render time; no escape codes enter history. Everything else about your theme stays: its other colors, symbols and spinners, switching themes, auto dark/light and symbol presets keep working with the tint, and `/yandere colors off` restores it exactly. While omp works, a stalker peeks at you from behind the wall. In Tern panes with `styles` support, she creeps along the pane edges instead.
+`/yandere colors on` tints whatever omp theme you use: accents, borders, Markdown and your message bubble turn pink, plum and crimson. Everything else about your theme stays: its other colors, symbols and status spinner, switching themes, auto dark/light and symbol presets keep working with the tint, and `/yandere colors off` restores it exactly. While omp works, a stalker peeks at you from behind the wall beside the turn timer.
+
+With omp's **Extension Reply Renderers** setting (`extensionRenderers.assistantText`) on, faces, hearts and `＊roleplay actions＊` in replies are colored at render time too; no escape codes enter history. In Tern's native view, replies stay uncolored.
 
 ![The stalker spinner beside the turn timer](demo/media/stalker.gif)
 

@@ -1,8 +1,9 @@
-import type { ExtensionUiComponent, Theme } from "@oh-my-pi/pi-coding-agent";
-import { hostTui } from "./host-tui.ts";
+import type { ExtensionRows, ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
+import { keys, width as cells } from "./host-tui.ts";
 import { atLeast, DERE_LEVELS, type DereLevel, levelRank, type YandereLocale, yanderify, yanderifyProse } from "./yandere.ts";
 
-const { Key, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } = hostTui;
+const { truncate, visibleWidth, wrap } = cells;
+const KEY_CONTEXT = { kitty: false, backspaceIsCtrl: false };
 
 const TITLE_FACES: Record<DereLevel, string> = { dere: "♡", clingy: "♡", obsessed: "(◉‿◉)🔪", yanderu: "(◉ˍ◉)🔪" };
 
@@ -20,19 +21,21 @@ export const DEFAULT_SETTINGS: Readonly<YandereSettings> = {
 
 export type Capability = "waiting for first reply" | "available" | "unavailable";
 
+/** The omp setting that lets extensions restyle assistant replies on screen. */
+export const RENDERER_SETTING = "Extension Reply Renderers (extensionRenderers.assistantText)";
+
 export type YandereStatus = YandereSettings & {
   rewrite: Capability;
   display: Capability;
-  nativeDisplay: Capability;
   promptFallback: boolean;
 };
 
 export function createStatusCard(
   status: YandereStatus,
-  theme: Theme,
+  theme: ExtensionTheme,
   done: (settings: YandereSettings | undefined) => void,
   requestRender: () => void,
-): ExtensionUiComponent {
+): ExtensionRows {
   const draft: YandereSettings = {
     enabled: status.enabled, style: status.style, level: status.level,
     locale: status.locale, colorsEnabled: status.colorsEnabled,
@@ -65,8 +68,8 @@ export function createStatusCard(
         if (bordered) lines.push(border(`${left}${"─".repeat(cardWidth - 2)}${right}`));
       };
       const row = (text: string) => {
-        for (const wrapped of wrapTextWithAnsi(text, contentWidth)) {
-          const line = truncateToWidth(wrapped, contentWidth, "");
+        for (const wrapped of wrap(text, contentWidth)) {
+          const line = truncate(wrapped, contentWidth, "");
           const padded = `${" ".repeat(padding)}${line}${" ".repeat(Math.max(0, contentWidth - visibleWidth(line)) + padding)}`;
           lines.push(bordered ? `${border("│")}${padded}${border("│")}` : padded);
         }
@@ -89,10 +92,10 @@ export function createStatusCard(
         row(`${theme.fg("text", key)}${value}`);
       };
       const levelRow = (textFor: (level: DereLevel) => string) => {
-        const reserved = Math.max(...levels.map((level) => wrapTextWithAnsi(textFor(level), contentWidth).length));
+        const reserved = Math.max(...levels.map((level) => wrap(textFor(level), contentWidth).length));
         const text = textFor(draft.level);
         row(text);
-        for (let used = wrapTextWithAnsi(text, contentWidth).length; used < reserved; used++) row("");
+        for (let used = wrap(text, contentWidth).length; used < reserved; used++) row("");
       };
 
       rule("╭", "╮");
@@ -129,12 +132,11 @@ export function createStatusCard(
         row(theme.fg("accent", theme.bold("Observed capabilities")));
         setting("Rewrite", theme.fg(status.rewrite === "available" ? "success" : "text", status.rewrite));
         setting("Screen display", theme.fg(status.display === "available" ? "success" : "text", status.display));
-        setting("Tern native", theme.fg(status.nativeDisplay === "available" ? "success" : "text", status.nativeDisplay));
         setting("ACP/RPC", theme.fg("warning", "unsupported"));
         setting("Prompt fallback", theme.fg(status.promptFallback ? "success" : "text", status.promptFallback ? "on" : "off"));
         row("");
         row(theme.fg("text", `Fallback reflects saved ${status.style}/${status.enabled ? "on" : "off"} settings, not the draft.`));
-        row(theme.fg("warning", "Display is experimental: ANSI prose and discovered Tern native hooks only; other clients are unsupported."));
+        row(theme.fg("warning", `Display and reply colors are experimental and need ${RENDERER_SETTING}; in Tern, colors stay off.`));
         row(theme.fg("text", "Observed in this session, not a support guarantee. Display never adds a prompt or changes history."));
         rule("├", "┤");
         row(theme.fg("text", "Tab controls · Esc cancel"));
@@ -142,29 +144,27 @@ export function createStatusCard(
       rule("╰", "╯");
       return lines;
     },
-    invalidate() {},
     handleInput(data: string) {
       if (closed) return;
-      if (matchesKey(data, Key.escape)) {
+      const key = keys.decodeKey(data, KEY_CONTEXT)?.id;
+      if (key === "escape") {
         close();
         return;
       }
-      if (matchesKey(data, Key.tab)) {
+      const edit = key === "left" || key === "right" || key === "enter" || key === "space";
+      if (key === "tab") {
         tab = tab === "controls" ? "compatibility" : "controls";
-      } else if (tab === "controls" && matchesKey(data, Key.up)) {
+      } else if (tab === "controls" && key === "up") {
         focus = (focus + 6) % 7;
-      } else if (tab === "controls" && matchesKey(data, Key.down)) {
+      } else if (tab === "controls" && key === "down") {
         focus = (focus + 1) % 7;
-      } else if (tab === "controls" && focus === 5 && matchesKey(data, Key.enter)) {
+      } else if (tab === "controls" && focus === 5 && key === "enter") {
         close({ ...draft });
         return;
-      } else if (tab === "controls" && focus === 6 && (matchesKey(data, Key.enter) || matchesKey(data, Key.space))) {
+      } else if (tab === "controls" && focus === 6 && (key === "enter" || key === "space")) {
         Object.assign(draft, DEFAULT_SETTINGS);
-      } else if (tab === "controls" && focus < 5 && (
-        matchesKey(data, Key.left) || matchesKey(data, Key.right) ||
-        matchesKey(data, Key.enter) || matchesKey(data, Key.space)
-      )) {
-        const direction = matchesKey(data, Key.left) ? -1 : 1;
+      } else if (tab === "controls" && focus < 5 && edit) {
+        const direction = key === "left" ? -1 : 1;
         if (focus === 0) draft.enabled = !draft.enabled;
         else if (focus === 1) draft.style = cycle(styles, draft.style, direction);
         else if (focus === 2) draft.level = cycle(levels, draft.level, direction);

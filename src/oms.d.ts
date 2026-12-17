@@ -2,3 +2,15 @@
 declare module "@oh-my-soup/pi-tui" {
   export * from "@oh-my-pi/pi-tui";
 }
+declare module "@oh-my-soup/pi-tui/driver/input/keys" {
+  export * from "@oh-my-pi/pi-tui/driver/input/keys";
+}
+declare module "@oh-my-soup/pi-tui/text/width" {
+  export * from "@oh-my-pi/pi-tui/text/width";
+}
+declare module "@oh-my-soup/pi-tui/theme/runtime" {
+  export * from "@oh-my-pi/pi-tui/theme/runtime";
+}
+declare module "@oh-my-soup/pi-tui/theme/theme" {
+  export * from "@oh-my-pi/pi-tui/theme/theme";
+}

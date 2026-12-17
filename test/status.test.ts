@@ -3,71 +3,72 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
-import { getThemeByName, Theme, type ExtensionUIContext, type ExtensionUiComponent } from "@oh-my-pi/pi-coding-agent";
-import { stripTerminalSequences, visibleWidth, type TUI } from "@oh-my-pi/pi-tui";
-import type { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import { installBlush } from "../src/blush.ts";
+import { getThemeByName, type AssistantTextRenderContext, type ExtensionCustomFactory, type ExtensionCustomOptions, type ExtensionRows, type ExtensionTheme } from "@oh-my-pi/pi-coding-agent";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
+import { bold, createTheme, type ResolvedTheme } from "@oh-my-pi/pi-tui/theme/theme";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import yandereExtension from "../src/index.ts";
-import { createStatusCard } from "../src/status.ts";
+import { createStatusCard, RENDERER_SETTING } from "../src/status.ts";
 import { tintTheme } from "../src/theme.ts";
-import { DERE_LEVELS, type DereLevel, yanderify, yanderifyProse } from "../src/yandere.ts";
+import { DERE_LEVELS, type DereLevel, yanderify, yanderifyMarkdownProse, yanderifyProse } from "../src/yandere.ts";
 
 type Handler = (...args: unknown[]) => unknown;
 type Command = (args: string, ctx: unknown) => Promise<void>;
+type Renderer = (ctx: AssistantTextRenderContext) => string | undefined;
 let dir: string;
-let theme: Theme;
-let dispose: (() => void) | undefined;
+let dark: ResolvedTheme;
+let theme: ExtensionTheme;
 let shutdown: (() => unknown) | undefined;
 let restoreWriteSpy: (() => void) | undefined;
 
+/** omp's facade: the resolved theme's methods bound to it plus the attribute helpers. */
+function facade(resolved: ResolvedTheme): ExtensionTheme {
+  return new Proxy(resolved, {
+    get: (target, key) => {
+      if (key === "bold") return bold;
+      const value = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  }) as unknown as ExtensionTheme;
+}
+
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), "omp-yandere-status-"));
-  theme = await getThemeByName("dark") as Theme;
+  dark = (await getThemeByName("dark"))!;
+  setCurrentTheme(dark);
+  theme = facade(dark);
 });
 afterEach(async () => {
   restoreWriteSpy?.();
   restoreWriteSpy = undefined;
   await shutdown?.();
   shutdown = undefined;
-  dispose?.();
-  dispose = undefined;
+  setCurrentTheme(dark);
   await rm(dir, { recursive: true, force: true });
 });
 
-function fixture(withContainer = true, withNative = false) {
-  class Container { addChild(_child: unknown) {} }
-  class Assistant extends Container {
-    constructor() { super(); this.addChild({}); this.updateContent(); }
-    transform?: (text: string) => string;
-    setTextColorTransform(transform?: (text: string) => string) { this.transform = transform; }
-    updateContent() {}
-    invalidate() { mutations.push("refresh"); }
-  }
-  if (withNative) Object.defineProperty(Assistant.prototype, "describe", {
-    configurable: true, writable: true,
-    value() { return { k: "col", c: [{ k: "md", key: "t0", p: { text: "yandere" } }] }; },
-  });
+function fixture(withRenderer = true) {
   const handlers: Record<string, Handler> = {};
   let command!: Command;
+  let renderer: Renderer | undefined;
   const mutations: string[] = [];
   const history = [{ role: "assistant", content: [{ type: "text", text: "really lovely `raw_history`" }] }];
   const notices: string[] = [];
-  let component!: ExtensionUiComponent;
-  let options: Parameters<ExtensionUIContext["custom"]>[1];
+  let component!: ExtensionRows;
+  let options: ExtensionCustomOptions | undefined;
   let closeCount = 0;
   let onOpen = () => {};
   let renderCount = 0;
-  const custom: ExtensionUIContext["custom"] = <T>(
-    factory: (tui: TUI, theme: Theme, keybindings: KeybindingsManager, done: (result: T) => void) => ExtensionUiComponent | Promise<ExtensionUiComponent>,
-    customOptions?: Parameters<ExtensionUIContext["custom"]>[1],
-  ) => {
+  const custom = <T>(factory: ExtensionCustomFactory<T>, customOptions?: ExtensionCustomOptions) => {
     const { promise, resolve, reject } = Promise.withResolvers<T>();
     options = customOptions;
-    Promise.resolve(factory({ requestRender() { renderCount++; } } as never, theme, {} as never, (value) => {
+    const host = { requestRender() { renderCount++; }, size: () => ({ columns: 80, rows: 24 }), suspend() {} };
+    Promise.resolve(factory(host as never, theme, {} as never, (value) => {
       closeCount++;
       resolve(value);
     })).then((result) => {
-      component = result;
+      component = result as ExtensionRows;
       onOpen();
     }, reject);
     return promise;
@@ -81,27 +82,22 @@ function fixture(withContainer = true, withNative = false) {
   yandereExtension({
     pi: {
       getAgentDir: () => dir,
-      get theme() { return theme; },
-      Theme,
-      bindTheme(binding: (next: Theme) => void) {
-        mutations.push("bindTheme");
-        binding(theme);
-        return () => { mutations.push("unbindTheme"); };
-      },
-      getCurrentThemeName: () => "<in-memory>",
-      ...(withContainer ? { Container } : {}),
+      onThemeChange: () => () => {},
+      getThemePreferences: () => ({ colorBlindMode: false }),
     },
     registerCommand(_name: string, registration: { handler: Command }) { command = registration.handler; },
     on(name: string, handler: Handler) { handlers[name] = handler; },
     sendMessage() { mutations.push("sendMessage"); },
     sendUserMessage() { mutations.push("sendUserMessage"); },
     appendEntry() { mutations.push("appendEntry"); },
+    ...(withRenderer ? { registerAssistantTextRenderer(next: Renderer) { renderer = next; } } : {}),
   } as never);
   shutdown = () => handlers.session_shutdown?.({}, {});
-  if (withContainer) dispose = () => installBlush(Container, { isActive: () => false, transform: (text) => text, native: (text) => ({ text, marks: [] }) }).dispose();
   return {
     command, handlers, notices, ui, history, mutations,
-    discover() { return new Assistant(); },
+    render(text: string) {
+      return renderer!({ message: { role: "assistant", content: [{ type: "text", text }] }, contentIndex: 0, text, streaming: false } as never);
+    },
     get closes() { return closeCount; },
     get renders() { return renderCount; },
     get options() { return options; },
@@ -115,15 +111,15 @@ function fixture(withContainer = true, withNative = false) {
   };
 }
 
-function content(component: ExtensionUiComponent, width = 80): string {
-  return component.render(width).map(stripTerminalSequences).join("\n");
+function content(component: ExtensionRows, width = 80): string {
+  return component.render(width).map(stripEscapes).join("\n");
 }
 
-function press(component: ExtensionUiComponent, ...keys: string[]) {
+function press(component: ExtensionRows, ...keys: string[]) {
   for (const key of keys) component.handleInput?.(key);
 }
 
-function flattened(component: ExtensionUiComponent, width: number): string {
+function flattened(component: ExtensionRows, width: number): string {
   return content(component, width).replace(/[│\s]/g, "");
 }
 
@@ -144,7 +140,7 @@ describe("/yandere status dashboard", () => {
     press(reopened.component, " ", "\u001b");
     await reopened.finished;
     expect((await Bun.file(path).json()).enabled).toBe(true);
-    const reloaded = await fixture(false).status("tui", "");
+    const reloaded = await fixture().status("tui", "");
     expect(content(reloaded.component)).toContain("[ dere ]");
     press(reloaded.component, "\u001b");
     await reloaded.finished;
@@ -167,7 +163,7 @@ describe("/yandere status dashboard", () => {
   test("actual custom factory returns grouped, themed, width-safe controls and compatibility tabs", async () => {
     const app = fixture();
     const { component, finished } = await app.status();
-    expect(app.options).toEqual({ overlay: true, overlayOptions: { width: 68, anchor: "center", margin: 1 } });
+    expect(app.options).toEqual({ overlay: true });
     expect(component.render(0)).toEqual([]);
     expect(component.render(-1)).toEqual([]);
     for (const width of [1, 2, 3, 4, 12, 24, 48, 80]) {
@@ -175,8 +171,8 @@ describe("/yandere status dashboard", () => {
       expect(lines.length).toBeGreaterThan(10);
       expect(lines.every((line) => visibleWidth(line) === Math.min(width, 68))).toBe(true);
       if (width >= 4) {
-        expect(stripTerminalSequences(lines[0])).toMatch(/^╭─+╮$/);
-        expect(stripTerminalSequences(lines.at(-1)!)).toMatch(/^╰─+╯$/);
+        expect(stripEscapes(lines[0]!)).toMatch(/^╭─+╮$/);
+        expect(stripEscapes(lines.at(-1)!)).toMatch(/^╰─+╯$/);
       }
     }
     const controls = component.render(80).join("\n");
@@ -187,10 +183,6 @@ describe("/yandere status dashboard", () => {
     expect(content(component)).toContain("Yami colors");
     expect(content(component)).toContain("♥♥♡");
     expect(content(component)).not.toContain("Observed capabilities");
-    const firstRender = component.render(48);
-    expect(component.invalidate).toBeFunction();
-    component.invalidate!();
-    expect(component.render(48)).toEqual(firstRender);
 
     press(component, "\t");
     expect(content(component)).toContain("Observed capabilities");
@@ -299,7 +291,6 @@ describe("/yandere status dashboard", () => {
   for (const key of ["\r", "\u001b[13u"]) {
     test(`Enter on Save persists exactly once and syncs colors, rendering and badge once (${JSON.stringify(key)})`, async () => {
       const app = fixture();
-      const assistant = app.discover();
       const originalHistory = structuredClone(app.history);
       const { component, finished } = await app.status();
       const writeSpy = spyOn(fs, "writeFile");
@@ -315,12 +306,14 @@ describe("/yandere status dashboard", () => {
       expect(JSON.parse(await readFile(join(dir, "omp-yandere.json"), "utf8"))).toEqual({
         enabled: true, colors: true, style: "display", level: "yanderu", locale: "tr",
       });
-      expect(app.mutations).toEqual(["bindTheme", "refresh", "setStatus"]);
+      expect(app.mutations).toEqual(["setStatus"]);
+      expect(currentTheme()).not.toBe(dark);
+      expect(currentTheme().hex("mdHeading")).toBe("#ff6fa3");
       expect(app.history).toEqual(originalHistory);
       expect(await app.handlers.before_agent_start({ systemPrompt: ["base"] }, { agent: { kind: "main" } })).toBeUndefined();
-      assistant.updateContent();
-      expect(assistant.transform).toBeFunction();
-      expect(stripTerminalSequences(assistant.transform!(sample))).toBe(yanderifyProse(sample, { level: "yanderu", locale: "tr" }));
+      const rendered = app.render(sample)!;
+      expect(rendered).not.toBe(stripEscapes(rendered));
+      expect(stripEscapes(rendered)).toBe(yanderifyMarkdownProse(sample, { level: "yanderu", locale: "tr" }));
       expect(app.notices).toEqual([]);
       const reopened = await app.status();
       expect(content(reopened.component)).toContain("Draft unchanged");
@@ -334,25 +327,22 @@ describe("/yandere status dashboard", () => {
   test("Save refreshes existing display messages with colors off, and colors off restores the host theme", async () => {
     await writeFile(join(dir, "omp-yandere.json"), JSON.stringify({ enabled: true, colors: true, style: "display", level: "obsessed", locale: "auto" }));
     const app = fixture();
-    const heading = theme.getColorHex("mdHeading");
-    const assistant = app.discover();
     await app.handlers.session_start({}, { mode: "tui", ui: app.ui });
-    expect(theme.getColorHex("mdHeading")).toBe("#ff6fa3");
+    expect(currentTheme().hex("mdHeading")).toBe("#ff6fa3");
     app.mutations.length = 0;
     const { component, finished } = await app.status();
     press(component, "\u001b[B", "\u001b[B", "\u001b[C", "\u001b[B", "\u001b[B", " ", "\u001b[B", "\r");
     await finished;
-    expect(theme.getColorHex("mdHeading")).toBe(heading);
-    expect(app.mutations).toEqual(["unbindTheme", "refresh", "setStatus"]);
-    assistant.updateContent();
-    expect(assistant.transform!(sample)).toBe(yanderifyProse(sample, { level: "yanderu", locale: "auto" }));
+    expect(currentTheme()).toBe(dark);
+    expect(app.mutations).toEqual(["setStatus"]);
+    expect(app.render(sample)).toBe(yanderifyMarkdownProse(sample, { level: "yanderu", locale: "auto" }));
     app.mutations.length = 0;
     const reopened = await app.status();
     press(reopened.component, "\u001b[B", "\u001b[B", "\u001b[D", "\u001b[B", "\u001b[B", "\u001b[B", "\r");
     await reopened.finished;
-    expect(app.mutations).toEqual(["refresh", "setStatus"]);
-    assistant.updateContent();
-    expect(assistant.transform!(sample)).toBe(yanderifyProse(sample, { level: "obsessed", locale: "auto" }));
+    expect(app.mutations).toEqual(["setStatus"]);
+    expect(app.render(sample)).toBe(yanderifyMarkdownProse(sample, { level: "obsessed", locale: "auto" }));
+    expect(currentTheme()).toBe(dark);
   });
 
   test("live samples use the draft style, intensity and locale without changing history or prompt settings", async () => {
@@ -379,7 +369,7 @@ describe("/yandere status dashboard", () => {
     const path = join(dir, "omp-yandere.json");
     const saved = '{ "enabled": false, "colors": true, "style": "display", "level": "yanderu", "locale": "tr" }\n';
     await writeFile(path, saved);
-    const app = fixture(false);
+    const app = fixture();
     const { component, finished } = await app.status();
     for (const width of [12, 24, 48, 80]) {
       expect(component.render(width).every((line) => visibleWidth(line) === Math.min(width, 68))).toBe(true);
@@ -416,10 +406,10 @@ describe("/yandere status dashboard", () => {
   });
 
   for (const rewrite of ["waiting for first reply", "available", "unavailable"] as const) {
-    test(`honest rewrite observation ${rewrite} and ANSI discovery remain on Compatibility`, async () => {
+    test(`honest rewrite observation ${rewrite} and display discovery remain on Compatibility`, async () => {
       const app = fixture();
       if (rewrite === "available") {
-        app.discover();
+        app.render("hi");
         await app.handlers.assistant_message({ message: { role: "assistant", content: [] } });
       } else if (rewrite === "unavailable") {
         await app.handlers.message_end({ message: { role: "assistant", stopReason: "stop" } });
@@ -431,31 +421,37 @@ describe("/yandere status dashboard", () => {
       expect(text).toContain(rewrite === "available" ? "available" : "waiting for first reply");
       expect(text).toContain(`Prompt fallback ${rewrite === "available" ? "off" : "on"}`);
       expect(text).toContain("saved rewrite/on settings, not the draft.");
-      expect(text).toContain(`Tern native     ${rewrite === "available" ? "unavailable" : "waiting for first reply"}`);
+      expect(text).toContain(`Screen display  ${rewrite === "available" ? "available" : "waiting for first reply"}`);
       expect(text).toContain("ACP/RPC         unsupported");
+      expect(text).not.toContain("Tern native");
       press(component, "\u001b");
       await finished;
     });
   }
 
-  test("Tern native support is available only after its own describe hook is installed", async () => {
-    const app = fixture(true, true);
+  test("screen display is available only after the host calls the reply renderer, and unavailable without the API", async () => {
+    const app = fixture();
     const waiting = await app.status();
     press(waiting.component, "\t");
-    expect(content(waiting.component)).toContain("Tern native     waiting for first reply");
+    expect(content(waiting.component)).toContain("Screen display  waiting for first reply");
+    expect(flattened(waiting.component, 80)).toContain(RENDERER_SETTING.replace(/\s/g, ""));
     press(waiting.component, "\u001b");
     await waiting.finished;
-    app.discover();
+    app.render("hi");
     const discovered = await app.status();
     press(discovered.component, "\t");
-    expect(content(discovered.component)).toContain("Tern native     available");
-    expect(content(discovered.component)).toContain("ACP/RPC         unsupported");
+    expect(content(discovered.component)).toContain("Screen display  available");
     press(discovered.component, "\u001b");
     await discovered.finished;
+    const old = await fixture(false).status();
+    press(old.component, "\t");
+    expect(content(old.component)).toContain("Screen display  unavailable");
+    press(old.component, "\u001b");
+    await old.finished;
   });
 
   test("dashboard uses the current light host theme supplied to the factory", async () => {
-    theme = await getThemeByName("light") as Theme;
+    theme = facade((await getThemeByName("light"))!);
     const app = fixture();
     const { component, finished } = await app.status();
     const lines = component.render(80).join("\n");
@@ -471,6 +467,7 @@ describe("/yandere status dashboard", () => {
       const app = fixture();
       await app.command("status", { mode, ui: app.ui });
       expect(app.options).toBeUndefined();
+      expect(app.notices).toEqual([`Yandere on; style=rewrite; level=obsessed; locale=auto; colors=off; rewrite=waiting for first reply; display=waiting for first reply (needs ${RENDERER_SETTING} in /settings); ACP/RPC display=unsupported; prompt fallback=on`]);
       expect(await Bun.file(join(dir, "omp-yandere.json")).exists()).toBe(false);
       expect(app.mutations).toEqual([]);
     });
@@ -481,6 +478,7 @@ describe("/yandere status dashboard", () => {
     const { custom: _custom, ...ui } = app.ui;
     await app.command("status", { mode: "tui", ui });
     expect(app.options).toBeUndefined();
+    expect(app.notices).toEqual(["Yandere on; style=rewrite; level=obsessed; locale=auto; colors=off; rewrite=waiting for first reply; display=unavailable; ACP/RPC display=unsupported; prompt fallback=on"]);
     expect(app.mutations).toEqual([]);
   });
 });
@@ -488,17 +486,16 @@ describe("/yandere status dashboard", () => {
 describe("obsession meter layout", () => {
   const statusFor = (level: DereLevel) => ({
     enabled: true, style: "rewrite", level, locale: "auto", colorsEnabled: true,
-    rewrite: "available", display: "available", nativeDisplay: "available", promptFallback: false,
+    rewrite: "available", display: "available", promptFallback: false,
   }) as const;
 
   test("the four level chips and the heart meter fit one row of the full-width card", async () => {
-    const theme = await getThemeByName("dark") as Theme;
     const heights = new Set<number>();
     for (const level of DERE_LEVELS) {
       const card = createStatusCard(statusFor(level), theme, () => {}, () => {});
       const lines = card.render(68);
       heights.add(lines.length);
-      const row = stripTerminalSequences(lines.find((line) => line.includes("Obsession"))!);
+      const row = stripEscapes(lines.find((line) => line.includes("Obsession"))!);
       expect(row).toMatch(/\[ yanderu \] [♥♡]{3} │$/);
       expect(row).toContain(`${"♥".repeat(DERE_LEVELS.indexOf(level))}${"♡".repeat(3 - DERE_LEVELS.indexOf(level))}`);
       for (const line of lines) expect(visibleWidth(line)).toBe(68);
@@ -510,9 +507,8 @@ describe("obsession meter layout", () => {
   });
 
   test("filled hearts bleed crimson only at yanderu", async () => {
-    const yami = await getThemeByName("dark") as Theme;
-    tintTheme(Theme, yami);
-    expect(yami.getFgAnsi("mdListBullet")).not.toBe(yami.getFgAnsi("accent"));
+    const yami = facade(tintTheme(createTheme, dark));
+    expect(yami.fgSgr("mdListBullet")).not.toBe(yami.fgSgr("accent"));
     const render = (level: DereLevel) => createStatusCard(statusFor(level), yami, () => {}, () => {}).render(68).join("\n");
     expect(render("yanderu")).toContain(yami.fg("mdListBullet", "♥♥♥"));
     expect(render("obsessed")).toContain(yami.fg("accent", "♥♥"));

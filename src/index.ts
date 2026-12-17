@@ -1,12 +1,13 @@
 import { readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { blush, blushMarks, type ContainerClass, installBlush, themePaint } from "./blush.ts";
-import { hostTui } from "./host-tui.ts";
-import { installNativeStalker } from "./native-stalker.ts";
-import { createStatusCard, DEFAULT_SETTINGS, type YandereSettings, type YandereStatus } from "./status.ts";
-import { stalkerPoseAt, stalkerPoseMs, YamiKawaiiTheme } from "./theme.ts";
+import { blushMarkdown, themePaint } from "./blush.ts";
+import { themeRuntime, themes, tui } from "./host-tui.ts";
+import {
+  type Capability, createStatusCard, DEFAULT_SETTINGS, RENDERER_SETTING, type YandereSettings, type YandereStatus,
+} from "./status.ts";
+import { YamiKawaiiTheme } from "./theme.ts";
 
-import type { ExtensionAPI, ExtensionUIContext, Theme } from "@oh-my-pi/pi-coding-agent";
+import type { ExtensionAPI, ExtensionTheme, ExtensionUIContext } from "@oh-my-pi/pi-coding-agent";
 import {
   atLeast, DERE_LEVELS, type DereLevel, findRival, hasDistress, injectReply, jealousOpener, type Rival,
   switchReaction, type YandereLocale, yanderify, yanderifyMarkdownProse, yanderifyProse,
@@ -249,7 +250,7 @@ type UiContext = {
     notify(message: string, level: "info" | "warning"): void;
     setStatus?(key: string, text: string | undefined): void;
     setWorkingMessage?(message?: string): void;
-    theme?: Theme;
+    theme?: ExtensionTheme;
     custom?: ExtensionUIContext["custom"];
   };
 };
@@ -287,8 +288,13 @@ export default function yandereExtension(pi: ExtensionAPI) {
   let workingMessageSet = false;
 
   const statePath = join(pi.pi.getAgentDir(), "omp-yandere.json");
-  const yamiTheme = new YamiKawaiiTheme(pi.pi);
-  let nativeStalker: ReturnType<typeof installNativeStalker> | undefined;
+  const yamiTheme = new YamiKawaiiTheme({
+    current: () => tui.untrack(themeRuntime.currentTheme),
+    set: themeRuntime.setCurrentTheme,
+    create: themes.createTheme,
+    onChange: (listener) => typeof pi.pi.onThemeChange === "function" ? pi.pi.onThemeChange(() => listener()) : () => {},
+    colorBlindMode: () => typeof pi.pi.getThemePreferences === "function" && pi.pi.getThemePreferences().colorBlindMode === true,
+  });
   const loadState = () => {
     stateReady ??= readFile(statePath, "utf8")
       .then((raw) => {
@@ -402,22 +408,26 @@ export default function yandereExtension(pi: ExtensionAPI) {
     return { from: previous.label, to: label };
   };
 
-  const paint = themePaint(() => pi.pi.theme);
-  const host = pi.pi as { Container?: ContainerClass };
-  const rendering = host.Container && installBlush(host.Container, {
-    isActive: () => renderAllowed && enabled && (style === "display" || colorsEnabled),
-    transform: (text) => {
-      const prose = style === "display" ? yanderifyProse(text, { level, locale }) : text;
-      return colorsEnabled ? blush(prose, paint) : prose;
-    },
-    native: (text) => {
+  // Display style and reply colors restyle the Markdown omp draws; history and model context keep the reply.
+  // The renderer reads `revision` and the active theme inside the host's render computation, so a settings
+  // change or a theme switch redraws every reply on screen.
+  const revision = tui.signal(0);
+  const paint = themePaint(() => themeRuntime.currentTheme());
+  const canRender = typeof pi.registerAssistantTextRenderer === "function";
+  let rendererSeen = false;
+  let subagentInstance = false;
+  if (canRender) {
+    pi.registerAssistantTextRenderer(({ text }) => {
+      revision();
+      if (subagentInstance) return undefined;
+      rendererSeen = true;
+      if (!renderAllowed || !enabled || (style !== "display" && !colorsEnabled)) return undefined;
       const prose = style === "display" ? yanderifyMarkdownProse(text, { level, locale }) : text;
-      return { text: prose, marks: colorsEnabled ? blushMarks(prose) : [] };
-    },
-  });
-  const nativeDisplaySupport = () => !host.Container ? "unavailable"
-    : rendering?.isNativeSupported() ? "available"
-    : rendering?.isSupported() ? "unavailable" : "waiting for first reply";
+      return colorsEnabled && !tui.nativeRendering() ? blushMarkdown(prose, paint) : prose;
+    });
+  }
+  const displaySupport = (): Capability => !canRender ? "unavailable" : rendererSeen ? "available" : "waiting for first reply";
+  const displayNote = () => displaySupport() === "waiting for first reply" ? ` (needs ${RENDERER_SETTING} in /settings)` : "";
 
   const syncColors = (ctx: UiContext) => {
     if (ctx.mode !== "tui" || ctx.agent?.kind === "sub") return;
@@ -433,8 +443,7 @@ export default function yandereExtension(pi: ExtensionAPI) {
     }
     renderAllowed = ctx.mode === "tui";
     syncColors(ctx);
-    rendering?.refresh();
-    nativeStalker?.refresh();
+    revision.update((value) => value + 1);
     updateBadge(ctx);
     if (!enabled || !atLeast(level, "obsessed")) restoreWorkingMessage(ctx);
   };
@@ -460,26 +469,22 @@ export default function yandereExtension(pi: ExtensionAPI) {
       const value = option.toLowerCase();
       const menacing = enabled && atLeast(level, "obsessed");
       if (!input || (arg === "status" && !option)) {
-        const display = !host.Container ? "unavailable" : rendering?.isSupported() ? "available" : "waiting for first reply";
+        const display = displaySupport();
         const status: YandereStatus = {
           enabled, style, level, locale, colorsEnabled,
           rewrite: hookSupport === undefined ? "waiting for first reply" : hookSupport ? "available" : "unavailable",
           display,
-          nativeDisplay: nativeDisplaySupport(),
           promptFallback: enabled && style === "rewrite" && hookSupport !== true,
         };
         if (ctx.mode === "tui" && typeof ctx.ui?.custom === "function") {
-          const settings = await ctx.ui.custom<YandereSettings | undefined>((tui, theme, _keybindings, done) =>
-            createStatusCard(status, theme, done, () => tui.requestRender()), {
-              overlay: true,
-              overlayOptions: { width: 68, anchor: "center", margin: 1 },
-            });
+          const settings = await ctx.ui.custom<YandereSettings | undefined>((ui, theme, _keybindings, done) =>
+            createStatusCard(status, theme, done, () => ui.requestRender()), { overlay: true });
           if (settings) {
             ({ enabled, style, level, locale, colorsEnabled } = settings);
             await persistSettings(ctx);
           }
         } else {
-          ctx.ui?.notify(`Yandere ${enabled ? "on" : "off"}; style=${style}; level=${level}; locale=${locale}; colors=${colorsEnabled ? "on" : "off"}; rewrite=${status.rewrite}; display=${display}; Tern native prose=${status.nativeDisplay}; ACP/RPC display=unsupported; prompt fallback=${status.promptFallback ? "on" : "off"}`, "info");
+          ctx.ui?.notify(`Yandere ${enabled ? "on" : "off"}; style=${style}; level=${level}; locale=${locale}; colors=${colorsEnabled ? "on" : "off"}; rewrite=${status.rewrite}; display=${display}${displayNote()}; ACP/RPC display=unsupported; prompt fallback=${status.promptFallback ? "on" : "off"}`, "info");
         }
         return;
       }
@@ -514,14 +519,14 @@ export default function yandereExtension(pi: ExtensionAPI) {
       await persistSettings(ctx);
       if (arg === "colors") {
         const flavor = colorsEnabled && enabled && atLeast(level, "obsessed") ? " Pink and crimson, just for you~ ♡" : "";
-        ctx.ui?.notify(`Yami-kawaii colors ${colorsEnabled ? "on" : "off"}${colorsEnabled && !enabled ? " (active when yandere mode is on)" : ""}.${flavor} Settings: /yandere status`, "info");
+        ctx.ui?.notify(`Yami-kawaii colors ${colorsEnabled ? "on" : "off"}${colorsEnabled && !enabled ? " (active when yandere mode is on)" : ""}.${flavor} Settings: /yandere status${colorsEnabled ? `; reply colors ${displaySupport()}${displayNote()}` : ""}`, "info");
       } else {
         const flavor = enabled && (arg === "level" || arg === "on") ? LEVEL_FLAVOR[level]
           : arg === "off" && atLeast(level, "obsessed") ? " …I'll be waiting~ ┬┴┬┴┤･ω･)ﾉ" : "";
         ctx.ui?.notify(`${enabled ? `Yandere on; style=${style}; level=${level}; locale=${locale}` : "Yandere off; /yandere on restores styling"}.${flavor} Settings: /yandere status`, "info");
       }
       if (enabled && style === "display") {
-        ctx.ui?.notify(`Experimental display: ANSI prose ${!host.Container ? "unavailable in this omp" : rendering?.isSupported() ? "available" : "waiting for first reply"}; Tern native prose ${nativeDisplaySupport()}. ACP/RPC rendering is unsupported; history stays unchanged and no prompt fallback is used.`, "info");
+        ctx.ui?.notify(`Experimental display: ${displaySupport() === "unavailable" ? "unavailable in this omp" : displaySupport()}${displayNote()}. ACP/RPC rendering is unsupported; history stays unchanged and no prompt fallback is used.`, "info");
       }
     },
   });
@@ -530,18 +535,13 @@ export default function yandereExtension(pi: ExtensionAPI) {
     await loadState();
     const ctx = rawCtx as UiContext;
     if (ctx.agent?.kind === "sub") {
-      rendering?.release();
+      subagentInstance = true;
       return;
     }
     loadPlain(ctx);
     syncColors(ctx);
     renderAllowed = ctx.mode === "tui";
-    nativeStalker ??= installNativeStalker(hostTui, {
-      get periodMs() { return stalkerPoseMs(level); },
-      pose: (now) => renderAllowed && enabled && colorsEnabled ? stalkerPoseAt(pi.pi.theme, now) : undefined,
-    });
-    rendering?.refresh();
-    nativeStalker.refresh();
+    revision.update((value) => value + 1);
     updateBadge(ctx);
     if (enabled && (level === "obsessed" || level === "yanderu") && isMainTui(ctx)) ctx.ui.notify(GREETINGS[level], "info");
   });
@@ -717,7 +717,6 @@ export default function yandereExtension(pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", () => {
-    nativeStalker?.dispose();
     yamiTheme.dispose();
   });
 }

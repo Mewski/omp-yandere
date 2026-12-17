@@ -2,10 +2,14 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { getThemeByName, Theme } from "@oh-my-pi/pi-coding-agent";
-import { blush, blushMarks, installBlush, themePaint } from "../src/blush.ts";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { type AssistantTextRenderer, getThemeByName } from "@oh-my-pi/pi-coding-agent";
+import { computed } from "@oh-my-pi/pi-tui";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import type { ResolvedTheme } from "@oh-my-pi/pi-tui/theme/theme";
+import { blushMarkdown, themePaint } from "../src/blush.ts";
 import yandereExtension, { REWRITE_NOTE, YANDERE_PROMPT } from "../src/index.ts";
+import { RENDERER_SETTING } from "../src/status.ts";
 import { STALKER_POSES_BY_LEVEL, stalkerPoseAt } from "../src/theme.ts";
 import {
   DERE_LEVELS, isInjectedLine, jealousOpener, SENPAI, switchReaction, YANDERE_FACES, yanderify, yanderifyMarkdownProse, yanderifyProse,
@@ -20,60 +24,44 @@ let command: Command;
 let commandName: string;
 let notices: string[];
 let stateDir = "";
-let baseTheme: Theme;
-let activeTheme: Theme;
-let themeBindings: Set<(theme: Theme) => void>;
-const assignTheme = (theme: Theme) => {
-  activeTheme = theme;
-  for (const binding of themeBindings) binding(theme);
+let dark: ResolvedTheme;
+let light: ResolvedTheme;
+let themeListeners: Set<() => void>;
+/** The host publishes another theme, as omp's theme service does on /theme or a terminal appearance change. */
+const switchHostTheme = (theme: ResolvedTheme) => {
+  setCurrentTheme(theme);
+  for (const listener of themeListeners) listener();
 };
-const tinted = (theme = activeTheme) => theme.getColorHex("mdHeading") === "#ff6fa3" || theme.getColorHex("mdHeading") === "#ad1457";
 const ctx = {
   mode: "tui",
   ui: {
     notify: (msg: string) => notices.push(msg),
     setStatus: () => {},
-    get theme() { return activeTheme; },
+    get theme() { return currentTheme(); },
   },
 };
 const event = () => ({ systemPrompt: ["base policy"] });
 
-class MockContainer {
-  addChild(_child: unknown) {}
-}
-class MockAssistant extends MockContainer {
-  transform: ((text: string) => string) | undefined;
-  text = "";
-  invalidations = 0;
-  constructor(text: string) {
-    super();
-    this.addChild({});
-    this.updateContent(text);
-  }
-  setTextColorTransform(transform?: (text: string) => string) { this.transform = transform; }
-  updateContent(text: string) { this.text = text; }
-  invalidate() { this.invalidations++; this.updateContent(this.text); }
-  render() { return this.transform?.(this.text) ?? this.text; }
-  describe() { return { k: "col", c: [{ k: "md", key: "t0", p: { text: this.text } }] }; }
-}
+let renderer: AssistantTextRenderer | undefined;
+/** Draws one assistant text block the way omp asks the registered renderer. */
+const render = (text: string, draw = renderer!) =>
+  draw({ message: { role: "assistant", content: [{ type: "text", text }], timestamp: 1 } as never, contentIndex: 0, text, streaming: false });
+const painted = (prose: string) => blushMarkdown(prose, themePaint(() => currentTheme()));
 
 let entries: Array<{ type: "custom"; customType: string; data: unknown }> = [];
 
-function installExtension(withContainer = true, version?: string) {
+function installExtension(withRenderer = true, version?: string) {
   const pi = {
     pi: {
       getAgentDir: () => stateDir,
       ...(version ? { VERSION: version } : {}),
-      Theme,
-      bindTheme: (binding: (theme: Theme) => void) => {
-        themeBindings.add(binding);
-        binding(activeTheme);
-        return () => { themeBindings.delete(binding); };
+      onThemeChange: (listener: () => void) => {
+        themeListeners.add(listener);
+        return () => { themeListeners.delete(listener); };
       },
-      getCurrentThemeName: () => "<in-memory>",
-      get theme() { return activeTheme; },
-      ...(withContainer ? { Container: MockContainer } : {}),
+      getThemePreferences: () => ({ colorBlindMode: false }),
     },
+    ...(withRenderer ? { registerAssistantTextRenderer: (draw: AssistantTextRenderer) => { renderer = draw; } } : {}),
     registerCommand(name: string, opts: { handler: Command }) {
       commandName = name;
       command = opts.handler;
@@ -85,23 +73,28 @@ function installExtension(withContainer = true, version?: string) {
       entries.push({ type: "custom", customType, data });
     },
   };
+  renderer = undefined;
   yandereExtension(pi as never);
+  return renderer;
 }
 
+beforeAll(async () => {
+  dark = (await getThemeByName("dark"))!;
+  light = (await getThemeByName("light"))!;
+});
 beforeEach(async () => {
   if (stateDir) await rm(stateDir, { recursive: true, force: true });
   stateDir = await mkdtemp(join(tmpdir(), "omp-yandere-test-"));
   notices = [];
   handlers = {};
-  baseTheme = await getThemeByName("dark") as Theme;
-  activeTheme = baseTheme;
-  themeBindings = new Set();
+  setCurrentTheme(dark);
+  themeListeners = new Set();
   entries = [];
   installExtension();
 });
 afterEach(() => {
   handlers.session_shutdown?.({}, {});
-  installBlush(MockContainer, { isActive: () => false, transform: (text) => text, native: (text) => ({ text, marks: [] }) }).dispose();
+  setCurrentTheme(dark);
 });
 afterAll(async () => {
   if (stateDir) await rm(stateDir, { recursive: true, force: true });
@@ -205,58 +198,70 @@ describe("omp-yandere", () => {
     expect(await Bun.file(join(stateDir, "omp-yandere.json")).json()).toEqual({ enabled: false, colors: false, style: "rewrite", level: "obsessed", locale: "auto" });
   });
 
-  test("tints the user's theme in place and restores it", async () => {
-    const heading = baseTheme.getColorHex("mdHeading");
-    const error = baseTheme.getColorHex("error");
+  test("tints a copy of the user's theme and restores the original", async () => {
+    const heading = dark.hex("mdHeading");
+    expect(heading).not.toBe("#ff6fa3");
     await handlers.session_start({}, ctx);
-    expect(tinted()).toBe(false);
+    expect(currentTheme()).toBe(dark);
     await command("colors on", ctx);
-    expect(activeTheme).toBe(baseTheme);
-    expect(activeTheme.getColorHex("mdHeading")).toBe("#ff6fa3");
-    expect(activeTheme.getColorHex("error")).toBe(error);
-    expect(stalkerPoseAt(activeTheme, 0)).toBe(STALKER_POSES_BY_LEVEL.obsessed[0]);
+    const tint = currentTheme();
+    expect(tint).not.toBe(dark);
+    expect(tint.hex("mdHeading")).toBe("#ff6fa3");
+    expect(tint.hex("error")).toBe(dark.hex("error"));
+    expect(dark.hex("mdHeading")).toBe(heading);
+    expect(stalkerPoseAt(tint, 0)).toBe(STALKER_POSES_BY_LEVEL.obsessed[0]);
+    expect(stalkerPoseAt(dark, 0)).toBeUndefined();
 
     await command("colors off", ctx);
-    expect(activeTheme.getColorHex("mdHeading")).toBe(heading);
-    expect(stalkerPoseAt(activeTheme, 0)).toBeUndefined();
+    expect(currentTheme()).toBe(dark);
     await command("colors on", ctx);
-    expect(tinted()).toBe(true);
+    expect(currentTheme()).not.toBe(dark);
     await command("off", ctx);
-    expect(activeTheme.getColorHex("mdHeading")).toBe(heading);
+    expect(currentTheme()).toBe(dark);
     expect(await Bun.file(join(stateDir, "omp-yandere.json")).json()).toEqual({ enabled: false, colors: true, style: "rewrite", level: "obsessed", locale: "auto" });
+  });
+
+  test("the stalker spinner follows the obsession level", async () => {
+    await command("colors on", ctx);
+    for (const level of DERE_LEVELS) {
+      await command(`level ${level}`, ctx);
+      expect({ level, pose: stalkerPoseAt(currentTheme(), 0) }).toEqual({ level, pose: STALKER_POSES_BY_LEVEL[level][0] });
+      expect(currentTheme().hex("mdHeading")).toBe("#ff6fa3");
+    }
+    await command("colors off", ctx);
+    expect(currentTheme()).toBe(dark);
   });
 
   test("follows omp theme switches, so the palette and the stalker survive any theme", async () => {
     await command("colors on", ctx);
-    const light = await getThemeByName("light") as Theme;
-    const lightHeading = light.getColorHex("mdHeading");
-    const lightError = light.getColorHex("error");
-    assignTheme(light);
-    expect(light.getColorHex("mdHeading")).toBe("#ad1457");
-    expect(light.getColorHex("error")).toBe(lightError);
-    expect(stalkerPoseAt(light, 0)).toBe(STALKER_POSES_BY_LEVEL.obsessed[0]);
-    expect(tinted(baseTheme)).toBe(false);
-    expect(stalkerPoseAt(baseTheme, 0)).toBeUndefined();
+    const lightHeading = light.hex("mdHeading");
+    switchHostTheme(light);
+    const tint = currentTheme();
+    expect(tint).not.toBe(light);
+    expect(tint.hex("mdHeading")).toBe("#ad1457");
+    expect(tint.hex("error")).toBe(light.hex("error"));
+    expect(light.hex("mdHeading")).toBe(lightHeading);
+    expect(stalkerPoseAt(tint, 0)).toBe(STALKER_POSES_BY_LEVEL.obsessed[0]);
 
     await command("level yanderu", ctx);
-    expect(stalkerPoseAt(light, 0)).toBe(STALKER_POSES_BY_LEVEL.yanderu[0]);
+    expect(currentTheme().hex("mdHeading")).toBe("#ad1457");
+    expect(stalkerPoseAt(currentTheme(), 0)).toBe(STALKER_POSES_BY_LEVEL.yanderu[0]);
     await command("colors off", ctx);
-    expect(light.getColorHex("mdHeading")).toBe(lightHeading);
-    expect(stalkerPoseAt(light, 0)).toBeUndefined();
-    assignTheme(baseTheme);
-    expect(tinted()).toBe(false);
+    expect(currentTheme()).toBe(light);
+    switchHostTheme(dark);
+    expect(currentTheme()).toBe(dark);
   });
 
   test("remembers the colors preference and only applies it in TUI sessions", async () => {
     await command("colors on", ctx);
-    expect(tinted()).toBe(true);
+    expect(currentTheme()).not.toBe(dark);
     await handlers.session_shutdown({}, {});
-    expect(tinted()).toBe(false);
+    expect(currentTheme()).toBe(dark);
     handlers = {};
     installExtension();
     const rpcContext = { mode: "rpc", ui: ctx.ui };
     await handlers.session_start({}, rpcContext);
-    expect(tinted()).toBe(false);
+    expect(currentTheme()).toBe(dark);
     expect(await Bun.file(join(stateDir, "omp-yandere.json")).json()).toEqual({ enabled: true, colors: true, style: "rewrite", level: "obsessed", locale: "auto" });
   });
 
@@ -321,7 +326,7 @@ describe("omp-yandere", () => {
     const content = [{ type: "text", text: "really lovely" }, { type: "toolCall", id: "exact" }];
     expect(await handlers.assistant_message({ message: { role: "assistant", content } })).toBeUndefined();
     expect(content).toEqual([{ type: "text", text: "really lovely" }, { type: "toolCall", id: "exact" }]);
-    expect(new MockAssistant("really lovely").render()).toBe(blush(yanderifyProse("really lovely", { level: "yanderu", locale: "tr" }), themePaint(() => activeTheme)));
+    expect(render("really lovely")).toBe(painted(yanderifyMarkdownProse("really lovely", { level: "yanderu", locale: "tr" })));
   });
 
   test("partial settings keep rewrite/obsessed/auto defaults", async () => {
@@ -340,93 +345,93 @@ describe("omp-yandere", () => {
     expect(notices.at(-1)).toContain("Yandere on; style=rewrite; level=obsessed; locale=auto; colors=off");
   });
 
-  test("display refreshes existing prose with colors off and honors level/locale/off changes", async () => {
+  test("display restyles reply prose with colors off and honors level/locale/off changes", async () => {
     const text = "really you and me together forever, so very good yoktur tehlikelidir";
-    const component = new MockAssistant(text);
-    expect(component.render()).toBe(text);
+    expect(render(text)).toBeUndefined();
     await command("display", ctx);
-    expect(component.render()).toBe(yanderifyProse(text));
-    expect(component.render()).not.toBe(text);
-    expect(component.invalidations).toBeGreaterThan(0);
-    expect(tinted()).toBe(false);
+    expect(render(text)).toBe(yanderifyMarkdownProse(text));
+    expect(render(text)).not.toBe(text);
+    expect(currentTheme()).toBe(dark);
     await command("level clingy", ctx);
-    expect(component.render()).toBe(yanderifyProse(text, { level: "clingy", locale: "auto" }));
+    expect(render(text)).toBe(yanderifyMarkdownProse(text, { level: "clingy", locale: "auto" }));
     await command("locale en", ctx);
-    expect(component.render()).toBe(yanderifyProse(text, { level: "clingy", locale: "en" }));
+    expect(render(text)).toBe(yanderifyMarkdownProse(text, { level: "clingy", locale: "en" }));
     await command("level yanderu", ctx);
-    expect(component.render()).toBe(yanderifyProse(text, { level: "yanderu", locale: "en" }));
+    expect(render(text)).toBe(yanderifyMarkdownProse(text, { level: "yanderu", locale: "en" }));
     await command("off", ctx);
-    expect(component.render()).toBe(text);
+    expect(render(text)).toBeUndefined();
     await command("on", ctx);
-    expect(component.render()).toBe(yanderifyProse(text, { level: "yanderu", locale: "en" }));
+    expect(render(text)).toBe(yanderifyMarkdownProse(text, { level: "yanderu", locale: "en" }));
     await command("rewrite", ctx);
-    expect(component.render()).toBe(text);
+    expect(render(text)).toBeUndefined();
   });
 
-  test("native display composes semantic blush and refreshes without changing stored prose", async () => {
-    const text = "really you ehehe~ (◕‿◕)♡ ^^ and `really you`\n\n> ~~~\n> really you\n> ~~~\n\n- ```\n  really you\n  ```\n\nHello `code\nreally world\ncode` really lovely you ♡.";
-    const component = new MockAssistant(text);
+  test("colored display paints prose only and keeps code, fences and links exact", async () => {
+    const text = "really you ehehe~ (◕‿◕)♡ ^^ and `really you ♡`\n\n> ~~~\n> really you ♡\n> ~~~\n\n- ```\n  really you ♡\n  ```\n\nHello `code\nreally world\ncode` really lovely you ♡ [see](https://example.com/♡).";
     await command("display", ctx);
     await command("colors on", ctx);
-    const md = component.describe().c[0]!;
-    expect(md.p.text).toBe(yanderifyMarkdownProse(text));
-    expect(md.p.text).not.toBe(text);
-    expect(md.p.text).toContain("> ~~~\n> really you\n> ~~~");
-    expect(md.p.text).toContain("- ```\n  really you\n  ```");
-    expect(md.p.text).toContain("`code\nreally world\ncode`");
-    expect("marks" in md.p ? md.p.marks : undefined).toEqual(blushMarks(yanderifyMarkdownProse(text)));
-    expect(blushMarks(yanderifyMarkdownProse(text)).map((mark) => mark.t)).toEqual(expect.arrayContaining(["ehehe~", "(◕‿◕)♡", "♡"]));
-    expect(component.text).toBe(text);
-    expect(JSON.stringify(component.describe())).not.toContain("\\u001b");
+    const shown = render(text)!;
+    expect(shown).toBe(painted(yanderifyMarkdownProse(text)));
+    expect(shown).toContain("\x1b[");
+    for (const exact of ["`really you ♡`", "> ~~~\n> really you ♡\n> ~~~", "- ```\n  really you ♡\n  ```", "`code\nreally world\ncode`", "(https://example.com/♡)"]) {
+      expect({ exact, kept: shown.includes(exact) }).toEqual({ exact, kept: true });
+    }
     await command("colors off", ctx);
-    expect(Object.hasOwn(component.describe().c[0]!.p, "marks")).toBe(false);
+    expect(render(text)).toBe(yanderifyMarkdownProse(text));
     await command("level yanderu", ctx);
-    expect(component.describe().c[0]!.p.text).toBe(yanderifyMarkdownProse(text, { level: "yanderu" }));
-    component.setTextColorTransform((run) => `HOST:${run}`);
-    expect(component.describe().c[0]!.p).toEqual({ text });
+    expect(render(text)).toBe(yanderifyMarkdownProse(text, { level: "yanderu" }));
     await command("off", ctx);
-    expect(component.describe().c[0]!.p).toEqual({ text });
+    expect(render(text)).toBeUndefined();
   });
 
-  test("composes blush after display prose and leaves host transforms authoritative", async () => {
-    const text = "really lovely you ehehe~";
-    const component = new MockAssistant(text);
-    await command("display", ctx);
+  test("rewrite style with colors paints the reply as written", async () => {
+    const text = "really lovely you ehehe~ (◕‿◕)♡";
     await command("colors on", ctx);
-    const expected = blush(yanderifyProse(text), themePaint(() => activeTheme));
-    expect(component.render()).toBe(expected);
-    component.setTextColorTransform((run) => `HOST:${run}`);
-    component.updateContent(text);
-    await command("level yanderu", ctx);
+    expect(render(text)).toBe(painted(text));
+    expect(render(text)).not.toBe(text);
     await command("colors off", ctx);
-    expect(component.render()).toBe(`HOST:${text}`);
-    component.setTextColorTransform(undefined);
-    component.invalidate();
-    expect(component.render()).toBe(yanderifyProse(text, { level: "yanderu" }));
+    expect(render(text)).toBeUndefined();
   });
 
-  test("display never falls back to a prompt even without a Container or rewrite hook", async () => {
+  test("replies on screen redraw after settings changes and theme switches", async () => {
+    const text = "really lovely you ehehe~ (◕‿◕)♡";
+    const shown = computed(() => render(text));
+    expect(shown()).toBeUndefined();
+    await command("display", ctx);
+    expect(shown()).toBe(yanderifyMarkdownProse(text));
+    await command("colors on", ctx);
+    const onDark = shown();
+    expect(onDark).toBe(painted(yanderifyMarkdownProse(text)));
+    switchHostTheme(light);
+    expect(shown()).toBe(painted(yanderifyMarkdownProse(text)));
+    expect(shown()).not.toBe(onDark);
+    await command("level yanderu", ctx);
+    expect(shown()).toBe(painted(yanderifyMarkdownProse(text, { level: "yanderu" })));
+  });
+
+  test("display never falls back to a prompt even without the renderer hook or rewrite hook", async () => {
     installExtension(false);
     await command("display", ctx);
+    expect(notices.at(-1)).toContain("Experimental display: unavailable in this omp");
     await handlers.message_end({ message: { role: "assistant", stopReason: "stop" } });
     const input = event();
     expect(await handlers.before_agent_start(input, { agent: { kind: "main" } })).toBeUndefined();
     expect(input.systemPrompt).toEqual(["base policy"]);
     expect(await handlers.assistant_message({ message: { role: "assistant", content: [{ type: "text", text: "really lovely" }] } })).toBeUndefined();
     await command("status", ctx);
+    expect(notices.at(-1)).toContain("; display=unavailable; ACP/RPC display=unsupported");
   });
 
   test("status reports observation honestly and never changes settings", async () => {
     const file = Bun.file(join(stateDir, "omp-yandere.json"));
     await command("status", ctx);
     expect(await file.exists()).toBe(false);
-    expect(notices.at(-1)).toContain("Tern native prose=waiting for first reply");
-    new MockAssistant("really lovely");
+    expect(notices.at(-1)).toBe(`Yandere on; style=rewrite; level=obsessed; locale=auto; colors=off; rewrite=waiting for first reply; display=waiting for first reply (needs ${RENDERER_SETTING} in /settings); ACP/RPC display=unsupported; prompt fallback=on`);
+    expect(render("really lovely")).toBeUndefined();
     await handlers.assistant_message({ message: { role: "assistant", content: [] } });
     await command("status", ctx);
     expect(await file.exists()).toBe(false);
-    expect(notices.at(-1)).toContain("Tern native prose=available");
-    expect(notices.at(-1)).toContain("ACP/RPC display=unsupported");
+    expect(notices.at(-1)).toBe("Yandere on; style=rewrite; level=obsessed; locale=auto; colors=off; rewrite=available; display=available; ACP/RPC display=unsupported; prompt fallback=off");
   });
 
   test("preview keeps sample case and settings unchanged, even while disabled", async () => {
@@ -489,20 +494,20 @@ describe("omp-yandere", () => {
     expect(max?.systemPrompt[1]).not.toContain("Turkish-aware");
   });
 
-  test("subagent turns never style prompts, rewrites, displays or command settings", async () => {
+  test("subagent turns never style prompts, rewrites, colors or command settings", async () => {
     const sub = { ...ctx, agent: { kind: "sub" } };
     const text = "really lovely";
-    const component = new MockAssistant(text);
     expect(await handlers.before_agent_start(event(), sub)).toBeUndefined();
     expect(await handlers.assistant_message({ message: { role: "assistant", content: [{ type: "text", text }] } }, sub)).toBeUndefined();
     await handlers.message_end({ message: { role: "assistant", stopReason: "stop" } }, sub);
     await command("display", sub);
+    await command("colors on", sub);
     expect(await Bun.file(join(stateDir, "omp-yandere.json")).exists()).toBe(false);
+    expect(currentTheme()).toBe(dark);
     await command("status", ctx);
+    expect(notices.at(-1)).toContain("rewrite=waiting for first reply");
     await command("display", ctx);
-    await handlers.session_start({}, sub);
-    expect(component.render()).toBe(yanderifyProse(text));
-    expect(tinted()).toBe(false);
+    expect(render(text)).toBe(yanderifyMarkdownProse(text));
   });
 });
 
@@ -563,24 +568,25 @@ describe("rival jealousy hooks", () => {
 });
 
 describe("subagent instances", () => {
-  test("a subagent's extension instance hands display back to the main session", async () => {
+  test("a subagent's extension instance leaves reply display to the main session", async () => {
     const text = "really lovely";
-    const component = new MockAssistant(text);
     const mainHandlers = handlers;
     const mainCommand = command;
+    const mainRenderer = renderer!;
     await mainCommand("display", ctx);
     await mainHandlers.session_start({}, ctx);
-    expect(component.render()).toBe(yanderifyProse(text));
+    expect(render(text, mainRenderer)).toBe(yanderifyMarkdownProse(text));
     handlers = {};
-    installExtension();
+    const subRenderer = installExtension()!;
     const subHandlers = handlers;
     await subHandlers.session_start({}, { ...ctx, agent: { kind: "sub" } });
+    expect(render(text, subRenderer)).toBeUndefined();
     handlers = mainHandlers;
     command = mainCommand;
     await command("level yanderu", ctx);
-    expect(component.render()).toBe(yanderifyProse(text, { level: "yanderu" }));
+    expect(render(text, mainRenderer)).toBe(yanderifyMarkdownProse(text, { level: "yanderu" }));
     await command("off", ctx);
-    expect(component.render()).toBe(text);
+    expect(render(text, mainRenderer)).toBeUndefined();
   });
 
   test("an aborted or failed reply never consumes the opener, and agent_end clears it", async () => {

@@ -1,12 +1,9 @@
-import type * as PiCodingAgent from "@oh-my-pi/pi-coding-agent";
-import type { Theme, ThemeBg, ThemeColor } from "@oh-my-pi/pi-coding-agent";
+import type { SymbolSet, Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import type { BackgroundKey, ForegroundKey, ThemeJson } from "@oh-my-pi/pi-tui/theme/schema";
+import type { ResolvedTheme, ThemeOptions } from "@oh-my-pi/pi-tui/theme/theme";
 import type { DereLevel } from "./yandere.ts";
 
-export type ThemeRuntime = Pick<typeof PiCodingAgent, "Theme" | "bindTheme" | "getCurrentThemeName" | "previewTheme">;
-
-const FG_DEFAULT = "\x1b[39m";
-
-type Palette = { fg: Partial<Record<ThemeColor, string>>; bg: Partial<Record<ThemeBg, string>> };
+type Palette = { fg: Partial<Record<ForegroundKey, string>>; bg: Partial<Record<BackgroundKey, string>> };
 
 const DARK_PALETTE: Palette = {
   fg: {
@@ -64,148 +61,115 @@ export const STALKER_POSES = STALKER_POSES_BY_LEVEL.obsessed;
 export const STALKER_POSE_MS = stalkerPoseMs("obsessed");
 
 export function stalkerPoseAt(theme: Theme | undefined, now: number): string | undefined {
-  const frames = theme?.getSpinnerFrames("activity");
-  const stalker = frames && STALKER_BY_FRAMES.get(frames);
+  const stalker = theme && STALKER_BY_FRAMES.get(theme.symbols.activityFrames);
   if (!stalker) return undefined;
   return stalker.poses[Math.floor(now / stalker.ms) % stalker.poses.length];
 }
 
-type Methods = {
-  [K in keyof Theme as Theme[K] extends (...args: never[]) => unknown ? K : never]: Theme[K];
-};
+const CURLY_UNDERLINE = "\x1b[4:3m";
 
-export function tintTheme(ThemeClass: ThemeRuntime["Theme"], base: Theme, level: DereLevel = "obsessed"): () => void {
-  const palette = base.isLight ? LIGHT_PALETTE : DARK_PALETTE;
-  const swatch = new ThemeClass(
-    palette.fg as Record<ThemeColor, string>,
-    palette.bg as Record<ThemeBg, string>,
-    base.getColorMode(),
-    base.getSymbolPreset(),
-    {},
-  );
-  const fgTinted = (color: ThemeColor) => Object.hasOwn(palette.fg, color);
-  const bgTinted = (color: ThemeBg) => Object.hasOwn(palette.bg, color);
-  const frames = STALKER_FRAMES.get(level)!;
-  const target = base as unknown as Record<string, unknown>;
-  const original = <K extends keyof Methods>(name: K): Methods[K] | undefined => {
-    const method = target[name];
-    return typeof method === "function" ? method.bind(base) as Methods[K] : undefined;
-  };
-
-  const getFgAnsi = original("getFgAnsi")!;
-  const fg = original("fg")!;
-  const hasColor = original("hasColor");
-  const getColorHex = original("getColorHex");
-  const fgResolved = original("fgResolved");
-  const getFgOnBgAnsi = original("getFgOnBgAnsi");
-  const fgOnBg = original("fgOnBg");
-  const getBgAnsi = original("getBgAnsi");
-  const bg = original("bg");
-  const bgFill = original("bgFill");
-  const getBgHex = original("getBgHex");
-  const getSpinnerFrames = original("getSpinnerFrames")!;
-
-  const tinted: Partial<Methods> = {
-    getFgAnsi: (color) => fgTinted(color) ? swatch.getFgAnsi(color) : getFgAnsi(color),
-    fg: (color, text) => {
-      const open = fgTinted(color) ? swatch.getFgAnsi(color) : getFgAnsi(color);
-      const body = open === FG_DEFAULT ? text : text.replaceAll(FG_DEFAULT, open);
-      return fgTinted(color) ? swatch.fg(color, body) : fg(color, body);
-    },
-    getSpinnerFrames: (type = "status") => type === "activity" ? frames : getSpinnerFrames(type),
-  };
-  if (hasColor) tinted.hasColor = (color) => fgTinted(color) || hasColor(color);
-  if (getColorHex) tinted.getColorHex = (color) => fgTinted(color) ? swatch.getColorHex(color) : getColorHex(color);
-  if (fgResolved) tinted.fgResolved = (color, text) => fgTinted(color) ? swatch.fg(color, text) : fgResolved(color, text);
-  if (getFgOnBgAnsi) {
-    tinted.getFgOnBgAnsi = (color, background) => fgTinted(color) ? swatch.getFgAnsi(color) : getFgOnBgAnsi(color, background);
-  }
-  if (fgOnBg) tinted.fgOnBg = (color, background, text) => fgTinted(color) ? swatch.fg(color, text) : fgOnBg(color, background, text);
-  if (getBgAnsi) tinted.getBgAnsi = (color) => bgTinted(color) ? swatch.getBgAnsi(color) : getBgAnsi(color);
-  if (bg) tinted.bg = (color, text) => bgTinted(color) ? swatch.bg(color, text) : bg(color, text);
-  if (bgFill) tinted.bgFill = (color, text) => bgTinted(color) ? swatch.bgFill(color, text) : bgFill(color, text);
-  if (getBgHex) tinted.getBgHex = (color) => bgTinted(color) ? swatch.getBgHex(color) : getBgHex(color);
-
-  const previous = new Map<string, PropertyDescriptor | undefined>();
-  for (const [name, value] of Object.entries(tinted)) {
-    previous.set(name, Object.getOwnPropertyDescriptor(base, name));
-    Object.defineProperty(base, name, { value, configurable: true, writable: true, enumerable: false });
-  }
-  return () => {
-    for (const [name, descriptor] of previous) {
-      if (Object.getOwnPropertyDescriptor(base, name)?.value !== tinted[name as keyof Methods]) continue;
-      if (descriptor) Object.defineProperty(base, name, descriptor);
-      else delete target[name];
+/** `symbols` with other activity frames; every other glyph, method and getter answers from `symbols` itself. */
+function withActivityFrames(symbols: SymbolSet, frames: readonly string[]): SymbolSet {
+  const derived = Object.create(symbols) as Record<string, unknown>;
+  for (let proto = Object.getPrototypeOf(symbols); proto && proto !== Object.prototype; proto = Object.getPrototypeOf(proto)) {
+    for (const name of Object.getOwnPropertyNames(proto)) {
+      if (name === "constructor" || Object.hasOwn(derived, name)) continue;
+      const { value, get } = Object.getOwnPropertyDescriptor(proto, name)!;
+      if (get) Object.defineProperty(derived, name, { get: () => get.call(symbols), enumerable: false });
+      else if (typeof value === "function") derived[name] = value.bind(symbols);
     }
-  };
+  }
+  derived.activityFrames = frames;
+  return derived as unknown as SymbolSet;
 }
 
+export type CreateTheme = (json: ThemeJson, options?: ThemeOptions) => ResolvedTheme;
+
+/** `base` with the yami-kawaii palette and the stalker as its activity spinner; `base` itself is never changed. */
+export function tintTheme(createTheme: CreateTheme, base: ResolvedTheme, level: DereLevel = "obsessed", colorBlindMode = false): ResolvedTheme {
+  const palette = base.dark ? DARK_PALETTE : LIGHT_PALETTE;
+  const tinted = createTheme(
+    { ...base.json, colors: { ...base.json.colors, ...palette.fg, ...palette.bg } },
+    {
+      depth: base.depth,
+      italics: base.italics,
+      symbolPreset: base.symbols.preset,
+      colorBlindMode,
+      styledUnderlines: base.style("typo", " ").includes(CURLY_UNDERLINE),
+    },
+  );
+  Object.defineProperty(tinted, "symbols", {
+    value: withActivityFrames(base.symbols, STALKER_FRAMES.get(level)!),
+    configurable: true, enumerable: true, writable: false,
+  });
+  return tinted;
+}
+
+/** The host's active theme, as `@oh-my-pi/pi-tui/theme/runtime` and the theme service publish it. */
+export type ThemeHost = {
+  current(): ResolvedTheme;
+  set(theme: ResolvedTheme): void;
+  create: CreateTheme;
+  /** Called after the host publishes another theme (switch, preview, terminal appearance, file reload). */
+  onChange?(listener: () => void): () => void;
+  colorBlindMode?(): boolean;
+};
+
+type Tint = { base: ResolvedTheme; level: DereLevel };
 const ACTIVE = Symbol.for("omp-yandere.theme");
-type Registry = { [ACTIVE]?: YamiKawaiiTheme };
+const TINTS = Symbol.for("omp-yandere.theme.tints");
+type Registry = { [ACTIVE]?: YamiKawaiiTheme; [TINTS]?: WeakMap<ResolvedTheme, Tint> };
+const registry = globalThis as Registry;
+const tints = registry[TINTS] ??= new WeakMap();
 
 export class YamiKawaiiTheme {
-  readonly #runtime: Partial<ThemeRuntime>;
+  readonly #host: ThemeHost;
   #level: DereLevel | undefined;
-  #current: Theme | undefined;
-  #tinted: { theme: Theme; restore: () => void } | undefined;
-  #unbind: (() => void) | undefined;
+  #unsubscribe: (() => void) | undefined;
 
-  constructor(runtime: Partial<ThemeRuntime>) {
-    this.#runtime = runtime;
+  constructor(host: ThemeHost) {
+    this.#host = host;
   }
 
   enable(level: DereLevel = "obsessed"): void {
-    const { Theme: ThemeClass, bindTheme } = this.#runtime;
-    if (typeof ThemeClass !== "function" || typeof bindTheme !== "function") return;
-    if (this.#unbind && this.#level === level) return;
-    this.#level = level;
-    if (this.#unbind) {
-      this.#untint();
-      this.#follow(this.#current);
-    } else {
-      const registry = globalThis as Registry;
-      if (registry[ACTIVE] !== this) registry[ACTIVE]?.dispose();
+    if (registry[ACTIVE] !== this) {
+      registry[ACTIVE]?.dispose();
       registry[ACTIVE] = this;
-      this.#unbind = bindTheme((theme) => this.#follow(theme));
     }
-    this.#repaint();
+    this.#level = level;
+    this.#unsubscribe ??= this.#host.onChange?.(() => this.#follow()) ?? (() => {});
+    this.#follow();
   }
 
   disable(): void {
-    if (!this.#unbind) return;
     this.dispose();
-    this.#repaint();
   }
 
   dispose(): void {
-    this.#unbind?.();
-    this.#unbind = undefined;
+    this.#unsubscribe?.();
+    this.#unsubscribe = undefined;
     this.#level = undefined;
-    this.#current = undefined;
-    this.#untint();
-    const registry = globalThis as Registry;
-    if (registry[ACTIVE] === this) delete registry[ACTIVE];
+    // A replaced instance (an extension reload) must not strip its successor's tint.
+    if (registry[ACTIVE] && registry[ACTIVE] !== this) return;
+    delete registry[ACTIVE];
+    const base = tints.get(this.#host.current())?.base;
+    if (base) this.#host.set(base);
   }
 
-  #follow(theme: Theme | undefined): void {
-    this.#current = theme;
-    if (this.#tinted?.theme === theme) return;
-    this.#untint();
-    const ThemeClass = this.#runtime.Theme;
-    if (!theme || !this.#level || typeof ThemeClass !== "function") return;
+  #follow(): void {
+    const level = this.#level;
+    if (!level) return;
+    const current = this.#host.current();
+    const tint = tints.get(current);
+    if (tint?.level === level) return;
+    const base = tint?.base ?? current;
+    let tinted: ResolvedTheme;
     try {
-      this.#tinted = { theme, restore: tintTheme(ThemeClass, theme, this.#level) };
-    } catch {}
-  }
-
-  #untint(): void {
-    this.#tinted?.restore();
-    this.#tinted = undefined;
-  }
-
-  #repaint(): void {
-    const name = this.#runtime.getCurrentThemeName?.();
-    if (!name || name.startsWith("<") || typeof this.#runtime.previewTheme !== "function") return;
-    this.#runtime.previewTheme(name).catch(() => {});
+      tinted = tintTheme(this.#host.create, base, level, this.#host.colorBlindMode?.() ?? false);
+    } catch {
+      return;
+    }
+    tints.set(tinted, { base, level });
+    this.#host.set(tinted);
   }
 }
